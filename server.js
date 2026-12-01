@@ -11,6 +11,7 @@ import { tmpdir } from 'os';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import Groq from 'groq-sdk';
 import multer from 'multer';
+import { randomBytes, scryptSync, timingSafeEqual } from 'crypto';
 import { connectDB, store } from './models.js';
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
@@ -470,6 +471,73 @@ app.post('/api/interview/speech-to-text', upload.single('audio'), async (req, re
     return res.json({ error: `STT Error: ${e.message}` });
   }
 });
+
+// ============ Auth Routes (register / login) ============
+// Simple email + password login for API testing. Data is kept in memory (resets on restart).
+
+const accounts = new Map(); // email -> { userId, email, name, salt, hash }
+const sessions = new Map(); // token -> userId
+
+function hashPassword(password, salt) {
+  return scryptSync(password, salt, 64).toString('hex');
+}
+
+// Register a new account
+app.post('/api/auth/register', (req, res) => {
+  const { name, email, password } = req.body || {};
+  if (!name || !email || !password) {
+    return res.status(400).json({ error: 'name, email and password are required' });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: 'Invalid email address' });
+  }
+  if (String(password).length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  }
+  const key = String(email).toLowerCase();
+  if (accounts.has(key)) {
+    return res.status(409).json({ error: 'Email already registered' });
+  }
+  const salt = randomBytes(16).toString('hex');
+  const userId = 'user_' + randomBytes(6).toString('hex');
+  accounts.set(key, { userId, email: key, name, salt, hash: hashPassword(String(password), salt) });
+  store.updateUser(userId, { name, email: key });
+  res.status(201).json({ message: 'Registered successfully', user: { userId, name, email: key } });
+});
+
+// Login with email + password
+app.post('/api/auth/login', (req, res) => {
+  const { email, password } = req.body || {};
+  if (!email || !password) {
+    return res.status(400).json({ error: 'email and password are required' });
+  }
+  const acc = accounts.get(String(email).toLowerCase());
+  const bad = () => res.status(401).json({ error: 'Invalid email or password' });
+  if (!acc) return bad();
+  const given = Buffer.from(hashPassword(String(password), acc.salt), 'hex');
+  const saved = Buffer.from(acc.hash, 'hex');
+  if (given.length !== saved.length || !timingSafeEqual(given, saved)) return bad();
+  const token = randomBytes(24).toString('hex');
+  sessions.set(token, acc.userId);
+  res.json({ message: 'Login successful', token, user: { userId: acc.userId, name: acc.name, email: acc.email } });
+});
+
+// Get the logged-in user (send header: Authorization: Bearer <token>)
+app.get('/api/auth/me', (req, res) => {
+  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  const userId = sessions.get(token);
+  if (!userId) return res.status(401).json({ error: 'Not logged in' });
+  res.json({ user: store.getOrCreateUser(userId) });
+});
+
+// Logout (invalidates the token)
+app.post('/api/auth/logout', (req, res) => {
+  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!sessions.delete(token)) return res.status(401).json({ error: 'Not logged in' });
+  res.json({ message: 'Logged out' });
+});
+
+// ============ End Auth Routes ============
 
 // ============ In-memory API Routes ============
 
